@@ -1,0 +1,295 @@
+# Canonical copy of the daily regression workflow.
+#
+# It must run from the PUBLIC report repo (Roshan-4/tg-automation-report):
+# public repos get free GitHub Actions minutes, the private org repo does not.
+# Deploy it to <report repo>/.github/workflows/regression.yml (see README -> GitHub Actions).
+# The workflow checks out the private test code with the SOURCE_REPO_TOKEN secret and
+# publishes the Allure report back into the repo it runs in (GitHub Pages, main branch).
+name: Daily Production Regression
+
+on:
+  workflow_dispatch:
+    inputs:
+      testSuit:
+        description: Predefined suite; wins over testType
+        required: true
+        default: FullRegressionSuit
+        type: choice
+        options:
+          - FullRegressionSuit
+          - LeadFormsSuit
+          - NegativeSuit
+          - HealthSuit
+          - None
+      testType:
+        description: Page-level test type; ignored when testSuit is not None
+        required: true
+        default: None
+        type: choice
+        options:
+          - None
+          - HomePage
+          - ProductDetailPages
+          - BrandPages
+          - ListingPages
+          - DealerPages
+          - ComparePages
+          - EMIPages
+          - TyrePages
+          - ImplementsPages
+          - NewsPages
+          - UsedTractorPages
+          - PageRedirections
+      environment:
+        description: Site under test
+        required: true
+        default: UAT
+        type: choice
+        options:
+          - UAT
+          - production
+      viewport:
+        description: Viewport(s) to run
+        required: true
+        default: both
+        type: choice
+        options:
+          - both
+          - desktop
+          - mobile
+      emailRecipients:
+        description: Report email group
+        required: true
+        default: From secret (default)
+        type: choice
+        options:
+          - From secret (default)
+          - QA
+          - TractorGuru Team
+          - QA + TractorGuru Team
+          - None
+      publishReport:
+        description: Publish the Allure report to GitHub Pages
+        required: true
+        default: true
+        type: boolean
+      sourceRef:
+        description: Branch of the private test repo to run
+        required: true
+        default: main
+        type: string
+
+  schedule:
+    - cron: '30 21 * * *'
+
+permissions:
+  contents: write
+  pages: write
+
+concurrency:
+  group: tgw-regression
+  cancel-in-progress: false
+
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+
+    env:
+      CI: 'true'
+      SOURCE_REPO: ${{ vars.SOURCE_REPO || 'auto-junction/tgw-qa-automation' }}
+
+    steps:
+      - name: Checkout private test repo
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.sourceRef || 'main' }}
+          token: ${{ secrets.SOURCE_REPO_TOKEN }}
+          fetch-depth: 1
+
+      - name: Resolve report URL
+        run: |
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          echo "REPORT_URL=https://${owner}.github.io/${GITHUB_REPOSITORY#*/}" >> "$GITHUB_ENV"
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Cache Cypress binary
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/Cypress
+          key: ${{ runner.os }}-cypress-${{ hashFiles('package-lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-cypress-
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Verify toolchain
+        run: |
+          node --version
+          npm --version
+          java -version
+          google-chrome --version
+          npx cypress verify
+
+      - name: Resolve selection
+        id: prepare
+        env:
+          TRIGGER_EVENT: ${{ github.event_name }}
+          INPUT_TEST_SUIT: ${{ inputs.testSuit }}
+          INPUT_TEST_TYPE: ${{ inputs.testType }}
+          INPUT_ENVIRONMENT: ${{ inputs.environment }}
+          INPUT_VIEWPORT: ${{ inputs.viewport }}
+          INPUT_EMAIL_RECIPIENTS: ${{ inputs.emailRecipients }}
+          INPUT_PUBLISH_REPORT: ${{ inputs.publishReport }}
+          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+          SCHEDULE_EMAIL_RECIPIENTS: ${{ vars.SCHEDULE_EMAIL_RECIPIENTS }}
+        run: node ci/github/run-selection.js --out=ci-runs.json
+
+      - name: Run regression and build reports
+        id: tests
+        continue-on-error: true
+        env:
+          SELECTION_FILE: ci-runs.json
+        run: bash ci/github/run-regression.sh
+
+      - name: Publish Allure report to GitHub Pages
+        id: deploy
+        if: always() && steps.prepare.outcome == 'success' && steps.prepare.outputs.publish == 'true'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ ! -f allure-report/index.html ]; then
+            echo "Allure report not found; deploy failed."
+            exit 1
+          fi
+          mkdir -p ci-work
+          touch allure-report/.nojekyll
+          rm -rf pages-repo
+          git clone --depth 1 "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" pages-repo
+          # Clear the previous report (HTML, widgets, screenshots/attachments); keep only the workflow.
+          find pages-repo -mindepth 1 -maxdepth 1 ! -name .git ! -name .github -exec rm -rf {} +
+          cp -R allure-report/. pages-repo/
+          (
+            cd pages-repo
+            git config user.name "TGW Automation"
+            git config user.email "qa-automation@tractorjunction.com"
+            # Single squashed commit: repo history (old screenshots) never accumulates.
+            git checkout --orphan report
+            git add -A
+            git commit -q -m "Report $(date -u +%Y-%m-%dT%H:%M:%SZ) (run ${GITHUB_RUN_ID})"
+            git push --force origin HEAD:main
+          )
+          gh api -X POST "repos/${GITHUB_REPOSITORY}/pages/builds" >/dev/null || echo "Pages build request skipped (build starts from the push)."
+          echo '{}' > ci-work/netlify.json
+          live_url="${REPORT_URL%/}"
+          # Wait until Pages serves THIS run's report (matching start time), not the previous one.
+          node -e "const fs=require('fs');const s=JSON.parse(fs.readFileSync('allure-report/widgets/summary.json','utf8'));fs.writeFileSync('ci-work/local-start',String((s.time||{}).start||''))"
+          expected="$(cat ci-work/local-start)"
+          for attempt in $(seq 1 40); do
+            if curl -fsS "${live_url}/widgets/summary.json?cb=${GITHUB_RUN_ID}-${attempt}" -o ci-work/live-summary.json 2>/dev/null; then
+              live_start="$(node -p "String((JSON.parse(require('fs').readFileSync('ci-work/live-summary.json','utf8')).time||{}).start||'')" 2>/dev/null || true)"
+              if [ -n "$expected" ] && [ "$live_start" = "$expected" ]; then
+                node -e "const s=JSON.parse(require('fs').readFileSync('ci-work/live-summary.json','utf8')).statistic||{};if(!s.total)process.exit(1);console.log('Live report total='+s.total+' passed='+s.passed+' failed='+s.failed)"
+                exit 0
+              fi
+            fi
+            echo "Waiting for Pages to serve the new report (attempt ${attempt}/40)..."
+            sleep 10
+          done
+          echo "Live report at ${live_url} did not update within ~7 minutes."
+          exit 1
+
+      - name: Send report email
+        id: email
+        if: always() && steps.prepare.outcome == 'success' && steps.prepare.outputs.email_group != 'none'
+        continue-on-error: true
+        env:
+          CRS_API_KEY: ${{ secrets.CRS_API_KEY }}
+          EMAIL_RECIPIENTS: ${{ secrets.EMAIL_RECIPIENTS }}
+        run: |
+          set -euo pipefail
+          if [ ! -f cypress/reports/html/index.html ] || [ ! -f allure-report/widgets/summary.json ]; then
+            echo "Report artifacts missing; email skipped."
+            exit 0
+          fi
+          case "${{ steps.prepare.outputs.email_group }}" in
+            qa) export EMAIL_RECIPIENTS='nitishpal@tractorjunction.com' ;;
+            team) export EMAIL_RECIPIENTS='tractor_guru_tech_product@tractorjunction.com' ;;
+            both) export EMAIL_RECIPIENTS='nitishpal@tractorjunction.com,tractor_guru_tech_product@tractorjunction.com' ;;
+            default) ;;
+            *) echo "Unknown email group"; exit 1 ;;
+          esac
+          if [ -z "${EMAIL_RECIPIENTS:-}" ]; then
+            echo "EMAIL_RECIPIENTS secret is empty"
+            exit 1
+          fi
+          mkdir -p ci-work
+          node cypress/scripts/sendEmail.js "${{ steps.prepare.outputs.environment }}" | tee ci-work/email.log
+          grep -q 'Email sent successfully!' ci-work/email.log
+
+      - name: Write job summary
+        if: always() && steps.prepare.outcome == 'success'
+        continue-on-error: true
+        run: |
+          node ci/github/verify-reports.js \
+            --selection ci-runs.json \
+            --combined ci-work/combined.json \
+            --jsons ci-work/jsons \
+            --html cypress/reports/html/index.html \
+            --allure allure-report/widgets/summary.json \
+            --runs ci-work/runs.tsv \
+            --netlify ci-work/netlify.json \
+            --test-status "$(cat ci-work/test-status 2>/dev/null || echo failure)" \
+            --report-status "$(cat ci-work/report-status 2>/dev/null || echo failure)" \
+            --deploy-status "${{ steps.deploy.outcome }}" \
+            --email-status "${{ steps.email.outcome }}" \
+            --report-url "$REPORT_URL"
+
+      - name: Upload failure logs and screenshots
+        # Public repo: artifacts are downloadable by anyone. Report itself is on Pages; keep raw data off.
+        if: failure() || steps.tests.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: tgw-regression-failures-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 3
+          if-no-files-found: ignore
+          path: |
+            ci-work/logs
+            ci-work/screenshots
+
+      - name: Final status gate
+        if: always()
+        run: |
+          test_status="$(cat ci-work/test-status 2>/dev/null || echo failure)"
+          report_status="$(cat ci-work/report-status 2>/dev/null || echo failure)"
+          deploy_outcome="${{ steps.deploy.outcome }}"
+          email_outcome="${{ steps.email.outcome }}"
+
+          echo "test=$test_status report=$report_status deploy=$deploy_outcome email=$email_outcome"
+
+          failed=0
+          if [ "$test_status" != "success" ]; then failed=1; fi
+          if [ "$report_status" != "success" ]; then failed=1; fi
+          if [ "${{ steps.prepare.outputs.publish }}" = "true" ] && [ "$deploy_outcome" != "success" ]; then failed=1; fi
+
+          if [ "$failed" -ne 0 ]; then
+            echo "::error::Regression gate failed (tests=$test_status report=$report_status deploy=$deploy_outcome)."
+            exit 1
+          fi
+
+          echo "Regression gate passed. Email status: $email_outcome"
