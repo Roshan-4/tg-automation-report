@@ -106,6 +106,7 @@ jobs:
           repository: ${{ env.SOURCE_REPO }}
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.sourceRef || 'main' }}
           token: ${{ secrets.SOURCE_REPO_TOKEN }}
+          persist-credentials: false
           fetch-depth: 1
 
       - name: Resolve report URL
